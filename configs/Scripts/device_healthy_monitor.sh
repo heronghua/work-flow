@@ -53,7 +53,7 @@ while true; do
         done
         echo ""
         echo "===== CPU 负载 (top 摘要) ====="
-        top -n 1 -b -o %CPU 2>/dev/null | head -15
+        top -b -c -n 2 -d 1 2>/dev/null | tail -20
     } > "$CPU_DIR/cpu_${TS}.txt" 2>&1
 
     # ---------- 3. GPU（自适应高通/ARM Mali）----------
