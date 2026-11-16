@@ -1,0 +1,5 @@
+adb push snapshot_config.pbtxt /data/misc/perfetto-configs/
+adb shell perfetto -c /data/misc/perfetto-configs/snapshot_config.pbtxt --txt \
+  --background -o /data/misc/perfetto-traces/health.pftrace
+
+  之后需要查看某一时刻的系统状态时，用 --clone-by-name health_monitor 生成快照即可，无需重启 trace。
