@@ -17,5 +17,8 @@ target_link_libraries(NV212PNG ${OpenCV_LIBRARIES})
 
 add_executable(RetryUntilSuccess src/RetryUntilSuccess.cpp)
 
+add_executable(Alarm src/alarm.cpp)
 install(TARGETS NV212PNG RetryUntilSuccess 
+        RUNTIME DESTINATION bin)
+install(TARGETS Alarm Alarm 
         RUNTIME DESTINATION bin)
