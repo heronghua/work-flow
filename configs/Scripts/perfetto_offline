@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# perfetto_offline - 离线 Perfetto UI + trace_processor_shell 多实例管理
+set -euo pipefail
+
+TP_DIR="/data/DevelopmentEnvironment/perfetto-cli"
+UI_DIR="/data/DevelopmentEnvironment/perfetto-ui"
+UI_PORT="${UI_PORT:-8080}"
+BASE_RPC_PORT="${BASE_RPC_PORT:-9001}"
+LOG_DIR="/tmp/perfetto_tp_logs"
+PID_DIR="/tmp/perfetto_tp_pids"
+UI_PID_FILE="/tmp/perfetto_ui.pid"
+
+usage() {
+  cat <<EOF
+用法:
+  $(basename "$0") <trace1> [trace2] ...   追加启动一个或多个 trace（自动分配端口）
+  $(basename "$0") --list                  列出当前运行中的实例
+  $(basename "$0") --stop-all              停止全部 trace_processor 实例和 UI 服务器
+  $(basename "$0") --stop <port>           停止指定端口的实例
+  $(basename "$0") --ui-only               只启动本地 UI 静态服务器
+  $(basename "$0") --help                  显示本帮助
+
+环境变量:
+  UI_PORT        本地 UI 端口（默认 8080）
+  BASE_RPC_PORT  RPC 起始端口（默认 9001）
+
+示例:
+  $(basename "$0") trace_A.pftrace
+  $(basename "$0") trace_B.pftrace trace_C.pftrace
+  $(basename "$0") --list
+  $(basename "$0") --stop 9002
+  $(basename "$0") --stop-all
+EOF
+}
+
+# ===== 依赖与路径检查 =====
+check_env() {
+  if [[ ! -x "$TP_DIR/trace_processor_shell" ]]; then
+    echo "错误: 找不到可执行的 trace_processor_shell: $TP_DIR/trace_processor_shell" >&2
+    exit 1
+  fi
+  if [[ ! -f "$UI_DIR/index.html" ]]; then
+    echo "错误: 找不到 UI 文件: $UI_DIR/index.html" >&2
+    exit 1
+  fi
+}
+
+mkdir -p "$LOG_DIR" "$PID_DIR"
+
+# ===== 清理已死进程的 pid 文件 =====
+cleanup_stale_pids() {
+  for pidfile in "$PID_DIR"/tp_*.pid; do
+    [[ -e "$pidfile" ]] || continue
+    PID=$(cat "$pidfile" 2>/dev/null || true)
+    if [[ -z "$PID" ]] || ! kill -0 "$PID" 2>/dev/null; then
+      rm -f "$pidfile"
+    fi
+  done
+  if [[ -f "$UI_PID_FILE" ]]; then
+    PID=$(cat "$UI_PID_FILE" 2>/dev/null || true)
+    if [[ -z "$PID" ]] || ! kill -0 "$PID" 2>/dev/null; then
+      rm -f "$UI_PID_FILE"
+    fi
+  fi
+}
+
+# ===== 启动 UI 静态服务器（幂等） =====
+start_ui_server() {
+  if curl -s -o /dev/null "http://127.0.0.1:${UI_PORT}/index.html" 2>/dev/null; then
+    echo "UI 静态服务器已在端口 $UI_PORT 运行。"
+    return 0
+  fi
+  echo "启动本地 UI 静态服务器 (端口 $UI_PORT)..."
+  (
+    cd "$UI_DIR"
+    nohup python3 -m http.server "$UI_PORT" >/tmp/perfetto_ui.log 2>&1 &
+    echo $! > "$UI_PID_FILE"
+  )
+  # 等待就绪
+  for i in $(seq 1 10); do
+    if curl -s -o /dev/null "http://127.0.0.1:${UI_PORT}/index.html" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "警告: UI 服务器可能未就绪，请检查 /tmp/perfetto_ui.log" >&2
+}
+
+# ===== 停止 UI 静态服务器 =====
+stop_ui_server() {
+  if [[ -f "$UI_PID_FILE" ]]; then
+    PID=$(cat "$UI_PID_FILE" 2>/dev/null || true)
+    if [[ -n "$PID" ]] && kill -0 "$PID" 2>/dev/null; then
+      echo "停止 UI 静态服务器 (PID $PID)"
+      kill "$PID" 2>/dev/null || true
+    fi
+    rm -f "$UI_PID_FILE"
+  fi
+}
+
+# ===== 查找一个空闲 RPC 端口 =====
+find_free_port() {
+  local port=$BASE_RPC_PORT
+  while true; do
+    if [[ -f "$PID_DIR/tp_${port}.pid" ]]; then
+      port=$((port + 1)); continue
+    fi
+    if curl -s -o /dev/null "http://127.0.0.1:${port}/status" 2>/dev/null; then
+      port=$((port + 1)); continue
+    fi
+    if command -v lsof >/dev/null 2>&1 && lsof -i tcp:"$port" >/dev/null 2>&1; then
+      port=$((port + 1)); continue
+    fi
+    echo "$port"
+    return
+  done
+}
+
+# ===== 启动单个 trace =====
+start_trace() {
+  local TRACE="$1"
+  if [[ ! -f "$TRACE" ]]; then
+    echo "跳过不存在的文件: $TRACE" >&2
+    return 1
+  fi
+
+  local RPC_PORT
+  RPC_PORT=$(find_free_port)
+  local LOG_FILE="$LOG_DIR/tp_${RPC_PORT}.log"
+  local PID_FILE="$PID_DIR/tp_${RPC_PORT}.pid"
+
+  echo "启动: $TRACE -> 端口 $RPC_PORT"
+  nohup "$TP_DIR/trace_processor_shell" server http \
+    --port "$RPC_PORT" \
+    --additional-cors-origins "http://localhost:${UI_PORT}" \
+    "$TRACE" >"$LOG_FILE" 2>&1 &
+  local PID=$!
+  echo "$PID" > "$PID_FILE"
+
+  # 等待就绪
+  local ready=0
+  for i in $(seq 1 15); do
+    if curl -s -o /dev/null "http://127.0.0.1:${RPC_PORT}/status" 2>/dev/null; then
+      ready=1; break
+    fi
+    sleep 1
+  done
+  if [[ $ready -eq 0 ]]; then
+    echo "  警告: 端口 $RPC_PORT 未在 15 秒内就绪，日志: $LOG_FILE" >&2
+  fi
+
+  echo "  已就绪: http://localhost:${UI_PORT}/?rpc_port=${RPC_PORT}"
+}
+
+# ===== 子命令：列出实例 =====
+list_instances() {
+  cleanup_stale_pids
+  local found=0
+  echo "当前运行中的实例:"
+  for pidfile in "$PID_DIR"/tp_*.pid; do
+    [[ -e "$pidfile" ]] || continue
+    local PORT PID
+    PORT=$(basename "$pidfile" .pid | sed 's/^tp_//')
+    PID=$(cat "$pidfile" 2>/dev/null || true)
+    if [[ -n "$PID" ]] && kill -0 "$PID" 2>/dev/null; then
+      echo "  端口 $PORT (PID $PID)  ->  http://localhost:${UI_PORT}/?rpc_port=${PORT}"
+      found=1
+    fi
+  done
+  [[ $found -eq 0 ]] && echo "  (无)"
+}
+
+# ===== 子命令：停止指定端口 =====
+stop_port() {
+  local PORT="$1"
+  local PID_FILE="$PID_DIR/tp_${PORT}.pid"
+  if [[ ! -f "$PID_FILE" ]]; then
+    echo "未找到端口 $PORT 对应的实例。" >&2
+    return 1
+  fi
+  local PID
+  PID=$(cat "$PID_FILE" 2>/dev/null || true)
+  if [[ -n "$PID" ]] && kill -0 "$PID" 2>/dev/null; then
+    echo "停止端口 $PORT 的实例 (PID $PID)"
+    kill "$PID" 2>/dev/null || true
+  fi
+  rm -f "$PID_FILE"
+}
+
+# ===== 子命令：停止全部 =====
+stop_all() {
+  for pidfile in "$PID_DIR"/tp_*.pid; do
+    [[ -e "$pidfile" ]] || continue
+    local PID
+    PID=$(cat "$pidfile" 2>/dev/null || true)
+    if [[ -n "$PID" ]] && kill -0 "$PID" 2>/dev/null; then
+      echo "停止 PID $PID"
+      kill "$PID" 2>/dev/null || true
+    fi
+    rm -f "$pidfile"
+  done
+  stop_ui_server
+  echo "全部已停止。"
+}
+
+# ===== 主流程 =====
+main() {
+  if [[ $# -eq 0 ]]; then
+    usage
+    exit 1
+  fi
+
+  case "$1" in
+    -h|--help)
+      usage; exit 0 ;;
+    --list)
+      list_instances; exit 0 ;;
+    --stop-all)
+      stop_all; exit 0 ;;
+    --stop)
+      [[ $# -ge 2 ]] || { echo "用法: $0 --stop <port>" >&2; exit 1; }
+      stop_port "$2"; exit 0 ;;
+    --ui-only)
+      check_env; start_ui_server
+      echo "UI 地址: http://localhost:${UI_PORT}"
+      exit 0 ;;
+    -*)
+      echo "未知选项: $1" >&2; usage; exit 1 ;;
+  esac
+
+  check_env
+  cleanup_stale_pids
+  start_ui_server
+
+  for TRACE in "$@"; do
+    start_trace "$TRACE" || true
+  done
+
+  echo
+  echo "提示: 请确保已启用 Relax CSP flag:"
+  echo "  http://localhost:${UI_PORT}/#!/flags/cspAllowAnyWebsocketPort"
+  echo "然后在 Chrome 新标签页打开上面的 URL。"
+  echo "查看实例: $(basename "$0") --list"
+  echo "停止全部: $(basename "$0") --stop-all"
+}
+
+main "$@"
