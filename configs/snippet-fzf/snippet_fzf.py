@@ -1,35 +1,23 @@
-#!/usr/bin/env python3
+#!/usr/bin/env python
 import csv
 import sys
 import subprocess
 import shutil
+from tools import copy_to_clipboard
+from tools import read_csv_with_header
 
-def copy_to_clipboard(text: str) -> bool:
-    if shutil.which("wl-copy"):
-        subprocess.run(["wl-copy"], input=text.encode(), check=False)
-        return True
-    if shutil.which("xclip"):
-        subprocess.run(["xclip", "-selection", "clipboard"], input=text.encode(), check=False)
-        return True
-    if shutil.which("xsel"):
-        subprocess.run(["xsel", "--clipboard", "--input"], input=text.encode(), check=False)
-        return True
-    return False
-
-def main():
+if __name__ == "__main__":
     if len(sys.argv) < 2:
         print("usage: snippet_fzf.py <csv_file>", file=sys.stderr)
         sys.exit(1)
 
     csv_path = sys.argv[1]
-    with open(csv_path, newline="", encoding="utf-8") as f:
-        reader = csv.reader(f)
-        header = next(reader, None)
-        if not header:
-            print("empty csv", file=sys.stderr)
-            sys.exit(1)
-        rows = [r for r in reader if r and any(c.strip() for c in r)]
-
+    try:
+        header, rows = read_csv_with_header(csv_path)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        sys.exit(1)
+        
     # 每一行用 " | " 拼接，方便 fzf 展示
     display_lines = [" | ".join(r) for r in rows]
     header_line = " | ".join(header)
@@ -62,6 +50,3 @@ def main():
         print(f"Copied: {command}")
     else:
         print("No clipboard tool found (wl-copy/xclip/xsel). Command:", command)
-
-if __name__ == "__main__":
-    main()

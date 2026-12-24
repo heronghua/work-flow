@@ -1,3 +1,4 @@
 build/
 configs/DecScripts/*.*
 !configs/DecScripts/.gitkeep
+__pycache__/
