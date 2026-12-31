@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""多引擎翻译工具。用法:
+    translate [--engines bing google youdao haici] [--source_lang en]
+                 [--target_lang zh] [--proxy URL] text...
+"""
+import sys
+import re
+import json
+import time
+import copy
+import random
+import socket
+import argparse
+import threading
+from urllib.parse import urlencode, quote_plus as url_quote, urlparse
+from urllib.request import urlopen, Request
+from urllib.error import URLError, HTTPError
+
+USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64; rv:50.0) "
+              "Gecko/20100101 Firefox/50.0")
+
+
+# ---------------- 基类 ----------------
+class BaseTranslator:
+    def __init__(self, name):
+        self._name = name
+        self._proxy_url = None
+
+    def request(self, url, data=None, post=False, header=None):
+        header = copy.deepcopy(header) if header else {}
+        header.setdefault("User-Agent", USER_AGENT)
+        if post and data:
+            data = urlencode(data).encode("utf-8")
+        elif not post and data:
+            url = url + "?" + urlencode(data)
+            data = None
+        req = Request(url, data, header)
+        try:
+            r = urlopen(req, timeout=5)
+        except (URLError, HTTPError, socket.timeout) as e:
+            sys.stderr.write("[%s] timeout/err: %s\n" % (self._name, e))
+            return None
+        charset = r.headers.get_param("charset") or "utf-8"
+        return r.read().decode(charset, errors="replace")
+
+    def http_get(self, url, data=None, header=None):
+        return self.request(url, data, False, header)
+
+    def http_post(self, url, data=None, header=None):
+        return self.request(url, data, True, header)
+
+    def set_proxy(self, proxy_url=None):
+        try:
+            import socks  # noqa
+        except ImportError:
+            sys.stderr.write("pySocks not installed, proxy ignored\n")
+            return
+        self._proxy_url = proxy_url
+        u = urlparse(proxy_url)
+        proxy_types = {
+            "http": socks.PROXY_TYPE_HTTP,
+            "socks": socks.PROXY_TYPE_SOCKS4,
+            "socks4": socks.PROXY_TYPE_SOCKS4,
+            "socks5": socks.PROXY_TYPE_SOCKS5,
+        }
+        socks.set_default_proxy(
+            proxy_type=proxy_types.get(u.scheme, socks.PROXY_TYPE_HTTP),
+            addr=u.hostname, port=u.port,
+            username=u.username, password=u.password)
+        socket.socket = socks.socksocket
+
+    def create_translation(self, sl, tl, text):
+        return {
+            "engine": self._name, "sl": sl, "tl": tl, "text": text,
+            "phonetic": "", "paraphrase": "", "explains": [],
+        }
+
+    def translate(self, sl, tl, text, options=None):
+        return self.create_translation(sl, tl, text)
+
+    def md5sum(self, text):
+        import hashlib
+        m = hashlib.md5()
+        m.update(text.encode("utf-8") if isinstance(text, str) else text)
+        return m.hexdigest()
+
+    def html_unescape(self, text):
+        import html
+        return html.unescape(text)
+
+
+# ---------------- 引擎 ----------------
+class BingDict(BaseTranslator):
+    def __init__(self):
+        super().__init__("bing")
+        self._url = "http://bing.com/dict/SerpHoverTrans"
+        self._cnurl = "http://cn.bing.com/dict/SerpHoverTrans"
+
+    def translate(self, sl, tl, text, options=None):
+        url = (self._cnurl if "zh" in tl else self._url) + "?q=" + url_quote(text)
+        headers = {
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.5",
+        }
+        resp = self.http_get(url, None, headers)
+        if not resp:
+            return None
+        res = self.create_translation(sl, tl, text)
+        res["phonetic"] = self._get_phonetic(resp)
+        res["explains"] = self._get_explains(resp)
+        return res
+
+    def _get_phonetic(self, html):
+        m = re.findall(r'<span class="ht_attr" lang=".*?">\[(.*?)\] </span>', html)
+        return self.html_unescape(m[0].strip()) if m else ""
+
+    def _get_explains(self, html):
+        m = re.findall(
+            r'<span class="ht_pos">(.*?)</span><span class="ht_trs">(.*?)</span>', html)
+        return ["%s %s" % item for item in m]
+
+
+class GoogleTranslator(BaseTranslator):
+    def __init__(self):
+        super().__init__("google")
+        self._host = "translate.googleapis.com"
+
+    def get_url(self, sl, tl, qry):
+        return ("https://{}/translate_a/single?client=gtx&sl={}&tl={}"
+                "&dt=at&dt=bd&dt=ex&dt=ld&dt=md&dt=qca&dt=rw&dt=rm&dt=ss&dt=t"
+                "&q={}").format(self._host, sl, tl, url_quote(qry))
+
+    def translate(self, sl, tl, text, options=None):
+        resp = self.http_get(self.get_url(sl, tl, text))
+        if not resp:
+            return None
+        try:
+            obj = json.loads(resp)
+        except Exception:
+            return None
+        res = self.create_translation(sl, tl, text)
+        res["paraphrase"] = self._get_paraphrase(obj)
+        res["explains"] = self._get_explains(obj)
+        res["phonetic"] = self._get_phonetic(obj)
+        res["detail"] = self._get_detail(obj)
+        res["alternative"] = self._get_alternative(obj)
+        return res
+
+    def _get_phonetic(self, obj):
+        for x in obj[0]:
+            if len(x) == 4:
+                return x[3]
+        return ""
+
+    def _get_paraphrase(self, obj):
+        return "".join(x[0] for x in obj[0] if x[0])
+
+    def _get_explains(self, obj):
+        explains = []
+        if len(obj) > 1 and obj[1]:
+            for x in obj[1]:
+                expl = "[{}] ".format(x[0][0])
+                expl += ";".join(i[0] for i in x[2])
+                explains.append(expl)
+        return explains
+
+    def _get_detail(self, resp):
+        if len(resp) < 13 or resp[12] is None:
+            return []
+        result = []
+        for x in resp[12]:
+            result.append("[{}]".format(x[0]))
+            for y in x[1]:
+                result.append("- {}".format(y[0]))
+                if len(y) >= 3:
+                    result.append("  * {}".format(y[2]))
+        return result
+
+    def _get_alternative(self, resp):
+        if len(resp) < 6 or resp[5] is None:
+            return []
+        definition = self._get_paraphrase(resp)
+        result = []
+        for x in resp[5]:
+            for i in x[2]:
+                if i[0] != definition:
+                    result.append(" * {}".format(i[0]))
+        return result
+
+
+class YoudaoTranslator(BaseTranslator):
+    def __init__(self):
+        super().__init__("youdao")
+        self.url = "https://fanyi.youdao.com/translate_o"
+        self.D = "97_3(jkMYg@T[KZQmqjTK"
+
+    def sign(self, text, salt):
+        return self.md5sum("fanyideskweb" + text + salt + self.D)
+
+    def translate(self, sl, tl, text, options=None):
+        salt = str(int(time.time() * 1000) + random.randint(0, 10))
+        sign = self.sign(text, salt)
+        header = {
+            "Cookie": "OUTFOX_SEARCH_USER_ID=-2022895048@10.168.8.76;",
+            "Referer": "http://fanyi.youdao.com/",
+            "User-Agent": ("Mozilla/5.0 (Windows NT 6.2; rv:51.0) "
+                           "Gecko/20100101 Firefox/51.0"),
+        }
+        data = {
+            "i": url_quote(text), "from": sl, "to": tl,
+            "smartresult": "dict", "client": "fanyideskweb",
+            "salt": salt, "sign": sign, "doctype": "json",
+            "version": "2.1", "keyfrom": "fanyi.web",
+            "action": "FY_BY_CL1CKBUTTON", "typoResult": "true",
+        }
+        resp = self.http_post(self.url, data, header)
+        if not resp:
+            return None
+        try:
+            obj = json.loads(resp)
+        except Exception:
+            return None
+        res = self.create_translation(sl, tl, text)
+        res["paraphrase"] = self._get_paraphrase(obj)
+        res["explains"] = self._get_explains(obj)
+        return res
+
+    def _get_paraphrase(self, obj):
+        t = obj.get("translateResult") or []
+        out = []
+        for n in t:
+            part = [m.get("tgt") for m in n if m.get("tgt")]
+            if part:
+                out.append(", ".join(part))
+        return "".join(out)
+
+    def _get_explains(self, obj):
+        explains = []
+        if "smartResult" in obj and obj["smartResult"]:
+            for e in obj["smartResult"].get("entries", []):
+                if e:
+                    explains.append(e.replace("\r", "").replace("\n", ""))
+        return explains
+
+
+class HaiciDict(BaseTranslator):
+    def __init__(self):
+        super().__init__("haici")
+
+    def translate(self, sl, tl, text, options=None):
+        resp = self.http_get("http://dict.cn/mini.php", {"q": url_quote(text)})
+        if not resp:
+            return None
+        res = self.create_translation(sl, tl, text)
+        m = re.findall(r"<span class='p'> \[(.*?)\]</span>", resp)
+        res["phonetic"] = m[0] if m else ""
+        mm = re.findall(r'<div id="e">(.*?)</div>', resp)
+        explains = []
+        for item in mm:
+            explains.extend(item.split("<br>"))
+        res["explains"] = explains
+        return res
+
+
+ENGINES = {
+    "bing": BingDict,
+#    "google": GoogleTranslator,
+#    "youdao": YoudaoTranslator,
+#    "haici": HaiciDict,
+}
+
+
+# ---------------- 工具 ----------------
+def sanitize_input_text(text):
+    while True:
+        try:
+            text.encode()
+            return text
+        except UnicodeEncodeError:
+            text = text[:-1]
+
+
+def normalize(text):
+    text = re.sub(r"([a-z])([A-Z][a-z])", r"\1 \2", text)
+    text = re.sub(r"([a-zA-Z])_([a-zA-Z])", r"\1 \2", text).lower()
+    return text
+
+
+# ---------------- 主逻辑 ----------------
+def run(engines, from_lang, to_lang, text, options=None, proxy=None):
+    options = options or []
+    translation = {"text": text, "status": 1, "results": []}
+
+    def runner(translator):
+        try:
+            res = translator.translate(from_lang, to_lang, text, options)
+        except Exception as e:
+            sys.stderr.write("[%s] exception: %s\n" % (translator._name, e))
+            res = None
+        if res:
+            translation["results"].append(copy.deepcopy(res))
+        else:
+            translation["status"] = 0
+
+    threads = []
+    for name in engines:
+        cls = ENGINES.get(name)
+        if not cls:
+            sys.stderr.write("Invalid engine name %s\n" % name)
+            continue
+        t_obj = cls()
+        if proxy:
+            t_obj.set_proxy(proxy)
+        t = threading.Thread(target=runner, args=(t_obj,))
+        threads.append(t)
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return translation
+
+def test_engines():
+    TEST_WORD = sys.argv[1] if len(sys.argv) > 1 else "naive"
+    print("测试词:", TEST_WORD, "\n" + "=" * 50)
+
+    summary = []
+    for name in ENGINES:
+        print("\n[%s]" % name)
+        result = run([name], "en", "zh", TEST_WORD)
+        results = result["results"]
+        if not results:
+            print("  ❌ 无结果 (status=%d)" % result["status"])
+            summary.append((name, "FAIL", "no result"))
+            continue
+        r = results[0]
+        paraphrase = r.get("paraphrase") or ""
+        explains = r.get("explains") or []
+        phonetic = r.get("phonetic") or ""
+        has_content = bool(paraphrase or explains or phonetic)
+        flag = "✅" if has_content else "⚠️ 结果为空字段"
+        print("  %s paraphrase=%r phonetic=%r explains=%d 条"
+              % (flag, paraphrase[:60], phonetic, len(explains)))
+        if explains:
+            print("     explains[0] =", explains[0][:80])
+        summary.append((name, "OK" if has_content else "EMPTY",
+                        "paraphrase=%d explains=%d phonetic=%d"
+                        % (bool(paraphrase), len(explains), bool(phonetic))))
+
+    print("\n" + "=" * 50 + "\n汇总:")
+    for name, status, detail in summary:
+        print("  %-10s %-6s %s" % (name, status, detail))
+    pass
+
+def just_use_bing():
+    """只用 Bing 引擎，终端友好输出。"""
+    p = argparse.ArgumentParser()
+    p.add_argument("--target_lang", default="zh")
+    p.add_argument("--source_lang", default="en")
+    p.add_argument("--proxy", default=None)
+    p.add_argument("text", nargs="+")
+    a = p.parse_args()
+
+    text = normalize(" ".join(sanitize_input_text(x) for x in a.text).strip("'\" ").strip())
+
+    t = BingDict()
+    if a.proxy:
+        t.set_proxy(a.proxy)
+    try:
+        res = t.translate(a.source_lang, a.target_lang, text)
+    except Exception as e:
+        sys.stderr.write("[bing] exception: %s\n" % e)
+        res = None
+
+    ok = bool(res and (res.get("paraphrase") or res.get("explains") or res.get("phonetic")))
+    print("原文:", text)
+    if not ok:
+        print("状态: 失败/无结果")
+        return
+    print("音标: [%s]" % res.get("phonetic", ""))
+    for e in res.get("explains", []):
+        print("  -", e)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--engines", nargs="+", default=["bing"])
+    p.add_argument("--target_lang", default="zh")
+    p.add_argument("--source_lang", default="en")
+    p.add_argument("--proxy", default=None)
+    p.add_argument("--options", default=None)
+    p.add_argument("text", nargs="+")
+    a = p.parse_args()
+    text = normalize(" ".join(sanitize_input_text(x) for x in a.text).strip("'\" ").strip())
+    options = a.options.split(",") if a.options else []
+    result = run(a.engines, a.source_lang, a.target_lang, text, options, a.proxy)
+    sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    just_use_bing()
+    #main()
+    #test_engines()

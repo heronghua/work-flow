@@ -3,17 +3,17 @@ if [[ "$(uname)" =~ "CYGWIN_*" ]]; then
         #echo "is cygwin"
         source ${M_COMPLETION_DIR}/base_completion.zsh
         # 确保 fzf 已安装
-        FZF_VI_OPTS="
+        FZF_VI_OPTS=(
           --reverse
-        "
+        )
         if ! command -v fzf &>/dev/null; then
             echo "警告: 请先安装 fzf: apt-cyg install fzf"
         fi
 
-        export FZF_CTRL_R_OPTS="
+        FZF_CTRL_R_OPTS=(
             --reverse
             --bind '?:toggle-preview'
-        "
+        )
 
         # 自定义 Ctrl+R 历史搜索小部件（修复多字节问题）
         fzf-history-widget() {
@@ -27,7 +27,7 @@ if [[ "$(uname)" =~ "CYGWIN_*" ]]; then
                     # 安全打印命令（处理多字节字符）
                     printf "%s\n" "$cmd"
                 done | \
-                fzf --reverse --tac --no-sort --query="$LBUFFER" ${=FZF_CTRL_R_OPTS})
+                fzf --tac --no-sort --query="$LBUFFER" "${FZF_CTRL_R_OPTS[@]}")
             
             # 如果用户选择了命令
             if [[ -n "$selected" ]]; then
