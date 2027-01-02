@@ -1,14 +1,18 @@
-export FZF_CTRL_R_OPTS="
-  --height 40%
+FZF_CTRL_R_OPTS=(
+  --height '40%'
   --reverse
-  --prompt=history> 
-  --bind ctrl-d:page-down,ctrl-u:page-up
-  --color fg:252,bg:233,hl:220,fg+:252,bg+:235,hl+:220
-  --color info:144,prompt:161,spinner:108,pointer:168,marker:168
-"
+  --prompt='history> '
+  --bind 'ctrl-d:page-down,ctrl-u:page-up'
+  --color 'fg:252,bg:233,hl:220,fg+:252,bg+:235,hl+:220'
+  --color 'info:144,prompt:161,spinner:108,pointer:168,marker:168'
+)
+
+# 确保没有任何下面这样的行（它们会把数组变成字符串）
+# export FZF_CTRL_R_OPTS
+# typeset -g FZF_CTRL_R_OPTS="--height 40% ..."
 
 typeset -g FZF_VI_OPTS=(
-  --height 40%
+  --height '40%'
   --reverse
 )
 
@@ -22,9 +26,9 @@ vi-fzf-completion() {
         # 使用 fd 或 find 查找文件
         local selected
         if command -v fd &>/dev/null; then
-            selected=$(fd --type f --hidden --exclude .git 2>/dev/null | fzf ${FZF_VI_OPTS})
+            selected=$(fd --type f --hidden --exclude .git 2>/dev/null | fzf "${FZF_VI_OPTS[@]}")
         else
-            selected=$(find . -type f 2>/dev/null | fzf ${FZF_VI_OPTS})
+            selected=$(find . -type f 2>/dev/null | fzf "${FZF_VI_OPTS[@]}")
         fi
 
         # 清除当前命令行

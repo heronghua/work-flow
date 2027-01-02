@@ -19,10 +19,10 @@ fi
 
 local M_COMPLETION_DIR="${0:A:h}"
 source ${M_COMPLETION_DIR}/base_completion.zsh
-FZF_VI_OPTS="
-  --height 40% 
+FZF_VI_OPTS=(
+  --height '40% '
   --reverse 
-"
+)
 fzf-history-widget() {
     local original_buffer=$BUFFER
     local original_cursor=$CURSOR
@@ -53,12 +53,11 @@ fzf-history-widget() {
                 cmd=${cmd#* }
                 print -r -- "${cmd}${delimiter}${item}"
             fi
-        done | fzf --height 40% --reverse --tac --query="$LBUFFER" \
+        done | fzf --tac --query="$LBUFFER" \
             --delimiter="$delimiter" \
             --with-nth=1 \
             --preview='printf "%s\n" {2}' \
             --preview-window='up:3:wrap:nohidden' \
-            --bind='ctrl-c:abort' \
             --no-sort \
             "${FZF_CTRL_R_OPTS[@]}"
     )
